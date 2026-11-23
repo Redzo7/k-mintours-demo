@@ -1,0 +1,88 @@
+import csv
+
+import pytest
+
+from drone_cover.experiments import (
+    CSV_COLUMNS,
+    GRIDS,
+    RunSpec,
+    Worker,
+    run_grid,
+    run_one,
+)
+
+
+def test_run_one_row_is_complete_and_consistent():
+    row = run_one(RunSpec("uniform", 3, 8, 5))
+    assert set(row) == set(CSV_COLUMNS)
+    assert row["status"] == "ok"
+    assert row["ok_ff"] is True and row["ok_ref"] is True
+    assert row["ref_equals_ff"] is True
+    assert row["m_lb"] <= row["m_ff"]
+    assert row["m_nearest"] >= row["m_ff"]
+    assert row["t_total"] == pytest.approx(
+        row["t_prune"] + row["t_equilibrium"] + row["t_greedy"]
+    )
+
+
+def test_run_one_is_deterministic_apart_from_times():
+    a = run_one(RunSpec("clustered", 1, 10, 8))
+    b = run_one(RunSpec("clustered", 1, 10, 8))
+    timing = {"t_prune", "t_equilibrium", "t_greedy", "t_total", "t_ref"}
+    assert {k: v for k, v in a.items() if k not in timing} == {
+        k: v for k, v in b.items() if k not in timing
+    }
+
+
+def test_baselines_can_be_skipped():
+    row = run_one(RunSpec("solar", 0, 10, 4, baselines=False))
+    assert row["m_nearest"] == "" and row["m_single"] == ""
+
+
+def test_timing_reps_are_recorded():
+    assert run_one(RunSpec("solar", 0, 10, 4, timing_reps=3))["timing_reps"] == 3
+
+
+def test_smoke_grid_writes_one_row_per_run(tmp_path):
+    specs = GRIDS["smoke"](2)
+    out = tmp_path / "smoke.csv"
+    n_bad = run_grid(specs, out, timeout=120, progress=False)
+    with out.open(newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert n_bad == 0
+    assert len(rows) == len(specs)
+    assert list(rows[0]) == CSV_COLUMNS
+    assert all(r["status"] == "ok" for r in rows)
+    assert all(r["ok_ff"] == "True" and r["ref_equals_ff"] == "True" for r in rows)
+
+
+def test_timeout_row_is_recorded_and_the_worker_recovers():
+    worker = Worker()
+    try:
+        slow = RunSpec("near_infeasible", 0, 8, 4, params={"eps": 1e-7})
+        row = worker.run(slow, timeout=0.001)
+        assert row["status"] == "timeout"
+        assert set(row) == set(CSV_COLUMNS)
+        after = worker.run(RunSpec("uniform", 0, 5, 3), timeout=120)
+        assert after["status"] == "ok"
+    finally:
+        worker.close()
+
+
+def test_errors_become_rows_not_crashes():
+    worker = Worker()
+    try:
+        row = worker.run(RunSpec("no_such_family", 0, 5, 3), timeout=120)
+        assert row["status"] == "error"
+        assert "no_such_family" in row["error_msg"]
+    finally:
+        worker.close()
+
+
+def test_every_named_grid_builds_specs_for_known_families():
+    from drone_cover.generator import FAMILIES
+
+    for name, build in GRIDS.items():
+        specs = build(2)
+        assert specs, name
+        assert all(s.family in FAMILIES for s in specs), name

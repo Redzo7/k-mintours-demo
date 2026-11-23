@@ -1,0 +1,306 @@
+"""Experiment runner: a grid of runs, one CSV row per run (see the design spec).
+
+Usage:
+    python -m drone_cover.experiments e1 --seeds 1000 --out results/e1.csv
+
+Runs are serial, in one long-lived worker process: timing needs a quiet
+machine, and a run that exceeds the timeout kills and restarts the worker
+(Windows has no signal.alarm).
+"""
+
+import argparse
+import csv
+import json
+import multiprocessing as mp
+import platform
+import statistics
+import sys
+import time
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from .baselines import best_single_depot_count, nearest_depot_count
+from .generator import FAMILIES
+from .instrumented import solve_instrumented
+from .reference import furthest_reach_greedy, lower_bound
+from .validate import check_tours
+
+CSV_COLUMNS = [
+    "family", "seed", "n", "k", "L", "params", "n_actual",
+    "k_after_pruning", "pct_unused_depots", "tours_per_depot",
+    "m_ff", "m_fg", "m_ref", "m_lb", "m_nearest", "m_single",
+    "ok_ff", "ok_fg", "ok_ref", "ref_equals_ff",
+    "t_prune", "t_equilibrium", "t_greedy", "t_total", "t_ref", "timing_reps",
+    "status", "error_msg", "fg_error",
+    "python", "numpy", "platform", "cpu",
+]  # fmt: skip
+
+MACHINE = {
+    "python": platform.python_version(),
+    "numpy": np.__version__,
+    "platform": platform.platform(),
+    "cpu": platform.processor(),
+}
+
+
+@dataclass(frozen=True)
+class RunSpec:
+    family: str
+    seed: int
+    n: int
+    k: int
+    L: float = 10.0
+    params: dict[str, float] = field(default_factory=dict)
+    timing_reps: int = 1  # median of this many solves is reported
+    baselines: bool = True  # E2 grids skip the O(k^3) baselines
+
+
+def _blank_row(spec: RunSpec, status: str = "ok") -> dict[str, object]:
+    row: dict[str, object] = {c: "" for c in CSV_COLUMNS}
+    row.update(
+        family=spec.family,
+        seed=spec.seed,
+        n=spec.n,
+        k=spec.k,
+        L=spec.L,
+        params=json.dumps(spec.params, sort_keys=True),
+        timing_reps=spec.timing_reps,
+        status=status,
+        **MACHINE,
+    )
+    return row
+
+
+def run_one(spec: RunSpec) -> dict[str, object]:
+    """Generate the instance, run solver, variants, reference and baselines."""
+    row = _blank_row(spec)
+    inst = FAMILIES[spec.family](spec.seed, spec.n, spec.k, spec.L, **spec.params)
+    row["n_actual"] = len(inst.segments)
+
+    runs = [solve_instrumented(inst, "ff") for _ in range(spec.timing_reps)]
+    first = runs[0]
+    times = {
+        name: statistics.median(getattr(r.times, name) for r in runs)
+        for name in ("prune", "equilibrium", "greedy")
+    }
+    per_depot = Counter(t.depot.id for t in first.tours)
+    row.update(
+        t_prune=times["prune"],
+        t_equilibrium=times["equilibrium"],
+        t_greedy=times["greedy"],
+        t_total=sum(times.values()),
+        k_after_pruning=first.k_after_pruning,
+        pct_unused_depots=100.0
+        * (len(inst.depots) - len(per_depot))
+        / len(inst.depots),
+        tours_per_depot=json.dumps(sorted(per_depot.values(), reverse=True)),
+        m_ff=len(first.tours),
+        ok_ff=check_tours(inst, first.tours).ok,
+    )
+
+    try:  # E8: the f = g reading of Def. 11 may fail outright
+        fg = solve_instrumented(inst, "fg")
+        row["m_fg"] = len(fg.tours)
+        row["ok_fg"] = check_tours(inst, fg.tours).ok
+    except ValueError as exc:
+        row["ok_fg"] = False
+        row["fg_error"] = repr(exc)
+
+    t0 = time.perf_counter()
+    ref = furthest_reach_greedy(inst)
+    row["t_ref"] = time.perf_counter() - t0
+    row.update(
+        m_ref=len(ref),
+        ok_ref=check_tours(inst, ref).ok,
+        m_lb=lower_bound(inst),
+        ref_equals_ff=len(ref) == len(first.tours),
+    )
+
+    if spec.baselines:
+        row["m_nearest"] = nearest_depot_count(inst)
+        single = best_single_depot_count(inst)
+        row["m_single"] = "" if single is None else single
+    return row
+
+
+def _run_one_safe(spec: RunSpec) -> dict[str, object]:
+    try:
+        return run_one(spec)
+    except Exception as exc:  # noqa: BLE001 - any failure becomes an error row
+        row = _blank_row(spec, "error")
+        row["error_msg"] = repr(exc)
+        return row
+
+
+def _serve(conn) -> None:  # runs in the worker process
+    while True:
+        spec = conn.recv()
+        if spec is None:
+            return
+        conn.send(_run_one_safe(spec))
+
+
+class Worker:
+    """One long-lived spawned process; `run` enforces a per-run timeout."""
+
+    def __init__(self) -> None:
+        self._start()
+
+    def _start(self) -> None:
+        ctx = mp.get_context("spawn")
+        self._conn, child = ctx.Pipe()
+        self._proc = ctx.Process(target=_serve, args=(child,), daemon=True)
+        self._proc.start()
+
+    def run(self, spec: RunSpec, timeout: float) -> dict[str, object]:
+        self._conn.send(spec)
+        if self._conn.poll(timeout):
+            return self._conn.recv()
+        self._proc.terminate()
+        self._proc.join()
+        self._start()
+        row = _blank_row(spec, "timeout")
+        row["error_msg"] = f"timeout after {timeout}s"
+        return row
+
+    def close(self) -> None:
+        try:
+            self._conn.send(None)
+            self._proc.join(5)
+        except (BrokenPipeError, OSError):
+            pass
+        if self._proc.is_alive():
+            self._proc.terminate()
+
+
+def run_grid(
+    specs: Sequence[RunSpec], out: Path, timeout: float, progress: bool = True
+) -> int:
+    """Run `specs` serially, writing one row each; returns the non-ok count."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    worker = Worker()
+    n_bad = 0
+    try:
+        with out.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
+            writer.writeheader()
+            for i, spec in enumerate(specs, 1):
+                row = worker.run(spec, timeout)
+                writer.writerow(row)
+                fh.flush()
+                n_bad += row["status"] != "ok"
+                if progress and i % 100 == 0:
+                    print(f"{i}/{len(specs)} runs", file=sys.stderr)
+    finally:
+        worker.close()
+    return n_bad
+
+
+# ---------------------------------------------------------------- grids
+
+E1_SETTINGS: list[tuple[str, int, int, dict[str, float]]] = [
+    ("uniform", 8, 5, {}),
+    ("uniform", 20, 10, {}),
+    ("solar", 12, 6, {}),
+    ("pipeline", 3, 10, {}),
+    ("clustered", 15, 12, {}),
+    ("near_infeasible", 8, 4, {"eps": 1e-3}),
+]
+
+
+def grid_smoke(seeds: int) -> list[RunSpec]:
+    return [RunSpec(fam, s, 5, 4) for fam in FAMILIES for s in range(seeds)]
+
+
+def grid_e1(seeds: int) -> list[RunSpec]:
+    """E1: validity and optimality over every family."""
+    return [
+        RunSpec(fam, s, n, k, 10.0, dict(params))
+        for fam, n, k, params in E1_SETTINGS
+        for s in range(seeds)
+    ]
+
+
+def grid_e2_n(seeds: int) -> list[RunSpec]:
+    """E2, n axis: solar with k fixed, so m stays (almost) constant."""
+    return [
+        RunSpec("solar", s, n, 6, timing_reps=5, baselines=False)
+        for n in (10, 20, 50, 100, 200, 500, 1000, 2000)
+        for s in range(seeds)
+    ]
+
+
+def grid_e2_k(seeds: int) -> list[RunSpec]:
+    """E2, k axis: solar with n fixed (m grows with k; the regression separates)."""
+    return [
+        RunSpec("solar", s, 100, k, timing_reps=5, baselines=False)
+        for k in (4, 8, 16, 32, 64, 128, 256, 512)
+        for s in range(seeds)
+    ]
+
+
+def grid_e2_m(seeds: int) -> list[RunSpec]:
+    """E2, m axis: near_infeasible eps sweep with n and k fixed."""
+    return [
+        RunSpec(
+            "near_infeasible", s, 8, 4, params={"eps": eps},
+            timing_reps=5, baselines=False,
+        )
+        for eps in (1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6)
+        for s in range(seeds)
+    ]  # fmt: skip
+
+
+def grid_e3(seeds: int) -> list[RunSpec]:
+    """E3: baseline gap by family, depot count and L."""
+    return [
+        RunSpec(fam, s, 20, k, L)
+        for fam in ("uniform", "solar", "clustered")
+        for k in (4, 8, 16)
+        for L in (8.0, 10.0, 14.0)
+        for s in range(seeds)
+    ]
+
+
+GRIDS: dict[str, Callable[[int], list[RunSpec]]] = {
+    "smoke": grid_smoke,
+    "e1": grid_e1,
+    "e2_n": grid_e2_n,
+    "e2_k": grid_e2_k,
+    "e2_m": grid_e2_m,
+    "e3": grid_e3,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run an experiment grid and write one CSV row per run."
+    )
+    parser.add_argument("grid", choices=sorted(GRIDS))
+    parser.add_argument("--seeds", type=int, default=30, help="seeds per setting")
+    parser.add_argument("--out", type=Path, help="CSV path (default results/GRID.csv)")
+    parser.add_argument("--timeout", type=float, default=60.0, help="seconds per run")
+    args = parser.parse_args(argv)
+
+    out = args.out or Path("results") / f"{args.grid}.csv"
+    specs = GRIDS[args.grid](args.seeds)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.with_suffix(".config.json").write_text(
+        json.dumps(
+            {"grid": args.grid, "seeds": args.seeds, "timeout": args.timeout,
+             "runs": len(specs), **MACHINE},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )  # fmt: skip
+    n_bad = run_grid(specs, out, args.timeout)
+    print(f"{len(specs)} runs written to {out}; {n_bad} not ok", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

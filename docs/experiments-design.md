@@ -84,7 +84,7 @@ At least 30 seeds per setting; bootstrap 95% CIs.
 |---|---|---|
 | E1 | Checker pass rate; `m_ff` vs `m_ref` and `m_lb`, 1000+ seeds, all families | Count exact matches. Log each mismatch and dump the instance to `results/mismatches/*.json`. |
 | E2 | Phase times vs n, k, m, one at a time | Log-log slope with bootstrap CI; OLS fit `t ~ a·m + b·n + c·k²` over all E2 rows. n axis: `solar` with k fixed (m stays constant). k axis: `solar` with n fixed (m grows with k, so the regression separates the terms); `e2_k` is the sparse contrast (each depot overlaps only its neighbour), `e2_k_dense` sets `spacing_ratio = 1.5/k` so all depots mutually overlap, m stays constant and the k^2 equilibrium term is exercised. m axis: `near_infeasible` eps sweep with n and k fixed. |
-| E3 | `(m_baseline − m_ff)/m_ff` by family, depot density, L | Paired Wilcoxon (ties and zeros reported); bootstrap CI of mean gap. |
+| E3 | `(m_baseline − m_ff)/m_ff` by family, depot count k, and one real axis per family: L for `uniform`, `height_ratio` for `solar`, `spread_ratio` for `clustered` (the other families scale with L, so varying L would only repeat instances) | Paired Wilcoxon (ties and zeros reported); bootstrap CI of mean gap. |
 | E8 | `m_fg`, `ok_fg` vs `m_ff` | `"fg"` variant uses its own `brentq` with the paper's proof brackets. Report where variants differ and which one the checker or reference rejects. |
 | E4 | % dominated, % unused depots | Proportions by family. Optional. |
 | E5 | m and tours per depot vs L, just feasible to large | Curve with CI. Optional. |

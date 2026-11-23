@@ -53,8 +53,8 @@ def furthest_reach_greedy(
 def max_tour_coverage(L: float, h: float) -> float:
     """Largest x-length any tour of a depot at height h can cover.
 
-    The symmetric triangle is optimal; w + 2*sqrt(wÂ˛/4 + hÂ˛) = L gives
-    w = (LÂ˛ - 4hÂ˛) / (2L). For h = 0 this is L/2 (a supremum, not attained).
+    The symmetric triangle is optimal; w + 2*sqrt(w²/4 + h²) = L gives
+    w = (L² - 4h²) / (2L). For h = 0 this is L/2 (a supremum, not attained).
     """
     return (L * L - 4.0 * h * h) / (2.0 * L)
 

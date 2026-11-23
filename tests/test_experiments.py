@@ -79,6 +79,32 @@ def test_errors_become_rows_not_crashes():
         worker.close()
 
 
+def test_a_dead_worker_becomes_an_error_row_and_is_replaced():
+    worker = Worker()
+    try:
+        worker._proc.terminate()
+        worker._proc.join()
+        row = worker.run(RunSpec("uniform", 0, 5, 3), timeout=120)
+        assert row["status"] == "error"
+        assert set(row) == set(CSV_COLUMNS)
+        assert "died" in row["error_msg"]
+        after = worker.run(RunSpec("uniform", 0, 5, 3), timeout=120)
+        assert after["status"] == "ok"
+        assert after["family"] == "uniform"
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize(("n_bad", "code"), [(2, 1), (0, 0)])
+def test_main_exit_code_reflects_bad_runs(monkeypatch, tmp_path, n_bad, code):
+    import drone_cover.experiments as exp
+
+    monkeypatch.setattr(exp, "run_grid", lambda *a, **k: n_bad)
+    out = tmp_path / "x.csv"
+    assert exp.main(["smoke", "--seeds", "1", "--out", str(out)]) == code
+    assert (tmp_path / "x.config.json").exists()
+
+
 def test_every_named_grid_builds_specs_for_known_families():
     from drone_cover.generator import FAMILIES
 

@@ -156,13 +156,41 @@ class Worker:
         self._proc = ctx.Process(target=_serve, args=(child,), daemon=True)
         self._proc.start()
 
-    def run(self, spec: RunSpec, timeout: float) -> dict[str, object]:
-        self._conn.send(spec)
-        if self._conn.poll(timeout):
-            return self._conn.recv()
+    def _restart(self) -> None:
         self._proc.terminate()
         self._proc.join()
+        self._conn.close()
         self._start()
+
+    def _wait_for_reply(self, timeout: float) -> bool:
+        """True if a reply is ready, False on timeout; EOFError if the worker died.
+
+        Windows pipes do not always signal a dead peer, so poll in short slices
+        and check the process itself.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if self._conn.poll(max(0.0, min(0.2, remaining))):
+                return True
+            if not self._proc.is_alive():
+                if self._conn.poll(0):  # reply sent just before exiting
+                    return True
+                raise EOFError("worker exited without replying")
+            if remaining <= 0:
+                return False
+
+    def run(self, spec: RunSpec, timeout: float) -> dict[str, object]:
+        try:
+            self._conn.send(spec)
+            if self._wait_for_reply(timeout):
+                return self._conn.recv()
+        except (EOFError, OSError) as exc:  # worker died (OOM kill, native crash)
+            self._restart()
+            row = _blank_row(spec, "error")
+            row["error_msg"] = f"worker process died: {exc!r}"
+            return row
+        self._restart()
         row = _blank_row(spec, "timeout")
         row["error_msg"] = f"timeout after {timeout}s"
         return row
@@ -299,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
     )  # fmt: skip
     n_bad = run_grid(specs, out, args.timeout)
     print(f"{len(specs)} runs written to {out}; {n_bad} not ok", file=sys.stderr)
-    return 0
+    return 1 if n_bad else 0
 
 
 if __name__ == "__main__":

@@ -1,7 +1,16 @@
+import itertools
+
 import pytest
 
-from drone_cover.generator import pipeline, random_instance, solar
-from drone_cover.geometry import validate_instance
+from drone_cover.generator import (
+    FAMILIES,
+    clustered,
+    near_infeasible,
+    pipeline,
+    random_instance,
+    solar,
+)
+from drone_cover.geometry import is_reachable, validate_instance
 from drone_cover.kmintours import solve_k_mintours
 from drone_cover.validate import check_solution
 
@@ -64,3 +73,68 @@ def test_regular_families_reject_bad_arguments(make):
         make(0, 0, 3)
     with pytest.raises(ValueError):
         make(0, 3, 0)
+
+
+SHAPES = {
+    "uniform": (8, 5),
+    "solar": (12, 6),
+    "pipeline": (3, 10),
+    "clustered": (15, 12),
+    "near_infeasible": (8, 4),
+}
+
+
+def test_registry_has_all_five_families():
+    assert set(FAMILIES) == set(SHAPES)
+
+
+@pytest.mark.parametrize("family", sorted(SHAPES))
+@pytest.mark.parametrize("seed", range(20))
+def test_every_family_is_feasible_and_solved_validly(family, seed):
+    n, k = SHAPES[family]
+    inst = FAMILIES[family](seed, n, k, 10.0)
+    assert len(inst.depots) == k
+    validate_instance(inst)
+    assert check_solution(inst, solve_k_mintours(inst)).ok
+
+
+@pytest.mark.parametrize("family", sorted(SHAPES))
+def test_every_family_is_deterministic_per_seed(family):
+    n, k = SHAPES[family]
+    make = FAMILIES[family]
+    assert make(3, n, k, 10.0) == make(3, n, k, 10.0)
+    assert make(3, n, k, 10.0) != make(4, n, k, 10.0)
+
+
+def test_clustered_depots_form_at_most_the_requested_groups():
+    # spread = 0.02 * L = 0.2, so a gap above 2.0 (ten sigma) separates clusters
+    inst = clustered(0, 15, 30, clusters=2, spread_ratio=0.02)
+    xs = sorted(d.x for d in inst.depots)
+    groups = 1 + sum(1 for a, b in itertools.pairwise(xs) if b - a > 2.0)
+    assert groups <= 2
+
+
+def test_near_infeasible_needle_depot_sits_near_L_over_2():
+    inst = near_infeasible(0, 8, 4, eps=1e-4)
+    needle = inst.depots[-1]
+    assert needle.id == 3
+    assert needle.h == pytest.approx(inst.L / 2 - 1e-4)
+    far = inst.segments[-1]
+    assert is_reachable(needle, far.xl, inst.L)
+    assert not any(is_reachable(d, far.xl, inst.L) for d in inst.depots[:-1])
+
+
+def test_near_infeasible_tour_count_grows_as_eps_shrinks():
+    counts = [
+        solve_k_mintours(near_infeasible(0, 4, 3, eps=e)).num_tours
+        for e in (1e-1, 1e-2, 1e-3, 1e-4)
+    ]
+    assert counts == sorted(counts)
+    assert counts[-1] > 5 * counts[0]
+
+
+@pytest.mark.parametrize("kwargs", [{"k": 1}, {"eps": 0.0}, {"eps": 5.0}, {"n": 0}])
+def test_near_infeasible_rejects_bad_arguments(kwargs):
+    args = {"seed": 0, "n": 4, "k": 3, "eps": 1e-3} | kwargs
+    with pytest.raises(ValueError):
+        near_infeasible(**args)

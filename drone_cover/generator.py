@@ -1,5 +1,7 @@
 """Seeded random instance generation for the demo and experiments."""
 
+from collections.abc import Callable
+
 import numpy as np
 
 from .geometry import reachable_interval
@@ -167,3 +169,82 @@ def pipeline(
     union = _strict_union(depots, L)
     assert len(union) == 1  # overlap < 1: neighbouring reaches overlap
     return Instance(_regular_segments(union[0][0], union[0][1], n, fill), depots, L)
+
+
+def uniform(seed: int, n: int, k: int, L: float = 10.0, **kwargs) -> Instance:
+    """Baseline family: `random_instance` with the common family signature."""
+    return random_instance(seed, k, n, L, **kwargs)
+
+
+def clustered(
+    seed: int,
+    n: int,
+    k: int,
+    L: float = 10.0,
+    clusters: int = 3,
+    spread_ratio: float = 0.15,
+    width_ratio: float = 2.0,
+    max_height_ratio: float = 0.95,
+) -> Instance:
+    """Depots from Gaussian clusters (many end up dominated); segments uniform.
+
+    Cluster centres are uniform in [0, width_ratio * L]; a depot joins a random
+    cluster, with x ~ Normal(centre, spread_ratio * L) and a uniform height.
+    Segments are sampled inside the union of the reachable intervals.
+    """
+    _check_family_args(n, k)
+    if clusters < 1 or not 0 <= max_height_ratio < 1:
+        raise ValueError("clusters must be >= 1 and max_height_ratio in [0, 1)")
+    rng = np.random.default_rng(seed)
+    for _ in range(MAX_TRIES):
+        centres = rng.uniform(0, width_ratio * L, size=clusters)
+        depots = tuple(
+            Depot(
+                j,
+                float(rng.normal(centres[rng.integers(clusters)], spread_ratio * L)),
+                float(rng.uniform(0, max_height_ratio * L / 2)),
+            )
+            for j in range(k)
+        )
+        union = _strict_union(depots, L)
+        if not union:
+            continue
+        segments = _sample_segments(rng, union, n)
+        if segments:
+            return Instance(tuple(segments), depots, L)
+    raise ValueError(f"Could not generate a clustered instance (seed={seed})")
+
+
+def near_infeasible(
+    seed: int, n: int, k: int, L: float = 10.0, eps: float = 1e-3
+) -> Instance:
+    """A uniform instance on k-1 depots plus one "needle" depot at height L/2 - eps.
+
+    The needle sits far right of everything else and one segment spans 99% of
+    its tiny reach (radius sqrt(L*eps)). Only the needle reaches that segment,
+    and every tour there covers about 2*eps of x-length, so m grows like
+    1/sqrt(eps): the paper's example of an instance whose output size is
+    unbounded in n and k (Section 1). Depot id k-1 is the needle.
+    """
+    _check_family_args(n, k)
+    if k < 2:
+        raise ValueError("near_infeasible needs k >= 2 (one needle depot)")
+    if not 0 < eps < L / 2:
+        raise ValueError(f"eps must be in (0, L/2), got {eps}")
+    base = random_instance(seed, k - 1, n, L)
+    far_x = max(iv[1] for d in base.depots if (iv := reachable_interval(d, L))) + L
+    needle = Depot(k - 1, far_x, L / 2 - eps)
+    needle_iv = reachable_interval(needle, L)
+    assert needle_iv is not None
+    radius = (needle_iv[1] - needle_iv[0]) / 2
+    segment = Segment(far_x - 0.99 * radius, far_x + 0.99 * radius)
+    return Instance(base.segments + (segment,), base.depots + (needle,), L)
+
+
+FAMILIES: dict[str, Callable[..., Instance]] = {
+    "uniform": uniform,
+    "solar": solar,
+    "pipeline": pipeline,
+    "clustered": clustered,
+    "near_infeasible": near_infeasible,
+}

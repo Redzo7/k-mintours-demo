@@ -1,4 +1,6 @@
 import csv
+import dataclasses
+import json
 
 import pytest
 
@@ -41,6 +43,51 @@ def test_baselines_can_be_skipped():
 
 def test_timing_reps_are_recorded():
     assert run_one(RunSpec("solar", 0, 10, 4, timing_reps=3))["timing_reps"] == 3
+
+
+def test_reference_is_timed_timing_reps_times(monkeypatch):
+    import drone_cover.experiments as exp
+
+    real = exp.furthest_reach_greedy
+    calls = []
+
+    def counting(inst):
+        calls.append(1)
+        return real(inst)
+
+    monkeypatch.setattr(exp, "furthest_reach_greedy", counting)
+    run_one(RunSpec("solar", 0, 10, 4, timing_reps=3))
+    assert len(calls) == 3
+    calls.clear()
+    run_one(RunSpec("solar", 0, 10, 4))
+    assert len(calls) == 1
+
+
+def test_phase_times_are_medians_and_total_is_the_sum_of_medians(monkeypatch):
+    import drone_cover.experiments as exp
+    from drone_cover.instrumented import PhaseTimes
+
+    real = exp.solve_instrumented
+    known = iter(
+        [
+            PhaseTimes(3.0, 6.0, 9.0),
+            PhaseTimes(1.0, 4.0, 7.0),
+            PhaseTimes(2.0, 5.0, 8.0),
+        ]
+    )
+
+    def fake(inst, variant):
+        res = real(inst, variant)
+        if variant == "ff":
+            return dataclasses.replace(res, times=next(known))
+        return res
+
+    monkeypatch.setattr(exp, "solve_instrumented", fake)
+    row = run_one(RunSpec("solar", 0, 10, 4, timing_reps=3))
+    assert row["t_prune"] == pytest.approx(2.0)
+    assert row["t_equilibrium"] == pytest.approx(5.0)
+    assert row["t_greedy"] == pytest.approx(8.0)
+    assert row["t_total"] == pytest.approx(15.0)
 
 
 def test_smoke_grid_writes_one_row_per_run(tmp_path):
@@ -103,6 +150,16 @@ def test_main_exit_code_reflects_bad_runs(monkeypatch, tmp_path, n_bad, code):
     out = tmp_path / "x.csv"
     assert exp.main(["smoke", "--seeds", "1", "--out", str(out)]) == code
     assert (tmp_path / "x.config.json").exists()
+
+
+def test_config_json_records_the_git_commit(monkeypatch, tmp_path):
+    import drone_cover.experiments as exp
+
+    monkeypatch.setattr(exp, "run_grid", lambda *a, **k: 0)
+    out = tmp_path / "x.csv"
+    assert exp.main(["smoke", "--seeds", "1", "--out", str(out)]) == 0
+    config = json.loads((tmp_path / "x.config.json").read_text(encoding="utf-8"))
+    assert "git_commit" in config and "git_dirty" in config
 
 
 def test_every_named_grid_builds_specs_for_known_families():

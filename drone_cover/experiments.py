@@ -14,6 +14,7 @@ import json
 import multiprocessing as mp
 import platform
 import statistics
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -76,7 +77,11 @@ def _blank_row(spec: RunSpec, status: str = "ok") -> dict[str, object]:
 
 
 def run_one(spec: RunSpec) -> dict[str, object]:
-    """Generate the instance, run solver, variants, reference and baselines."""
+    """Generate the instance, run solver, variants, reference and baselines.
+
+    Solver phases and the reference are each timed `timing_reps` times and
+    reported as medians; `t_total` is the sum of the per-phase medians.
+    """
     row = _blank_row(spec)
     inst = FAMILIES[spec.family](spec.seed, spec.n, spec.k, spec.L, **spec.params)
     row["n_actual"] = len(inst.segments)
@@ -110,9 +115,15 @@ def run_one(spec: RunSpec) -> dict[str, object]:
         row["ok_fg"] = False
         row["fg_error"] = repr(exc)
 
-    t0 = time.perf_counter()
-    ref = furthest_reach_greedy(inst)
-    row["t_ref"] = time.perf_counter() - t0
+    ref_times: list[float] = []
+    ref = []
+    for i in range(spec.timing_reps):
+        t0 = time.perf_counter()
+        result = furthest_reach_greedy(inst)
+        ref_times.append(time.perf_counter() - t0)
+        if i == 0:
+            ref = result  # m_ref, ok_ref, ref_equals_ff use the first result
+    row["t_ref"] = statistics.median(ref_times)
     row.update(
         m_ref=len(ref),
         ok_ref=check_tours(inst, ref).ok,
@@ -304,6 +315,26 @@ GRIDS: dict[str, Callable[[int], list[RunSpec]]] = {
 }
 
 
+def _git(*args: str) -> str | None:
+    """Stdout of a git command, or None if git is missing or fails."""
+    try:
+        done = subprocess.run(
+            ["git", *args], capture_output=True, text=True, timeout=10, check=True
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip()
+
+
+def git_state() -> dict[str, object]:
+    commit = _git("rev-parse", "HEAD")
+    status = _git("status", "--porcelain")
+    return {
+        "git_commit": commit or "unknown",
+        "git_dirty": None if status is None else bool(status),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run an experiment grid and write one CSV row per run."
@@ -320,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     out.with_suffix(".config.json").write_text(
         json.dumps(
             {"grid": args.grid, "seeds": args.seeds, "timeout": args.timeout,
-             "runs": len(specs), **MACHINE},
+             "runs": len(specs), **git_state(), **MACHINE},
             indent=2,
         ),
         encoding="utf-8",

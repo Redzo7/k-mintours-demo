@@ -90,3 +90,36 @@ def test_uncovered_length_counts_partial_overlap(case):
     assert uncovered_length(inst, (sol.tours[0], half, sol.tours[2])) == (
         pytest.approx(2.0)
     )
+
+
+@pytest.fixture
+def three_segments():
+    d = Depot(0, 0.0, 0.0)  # reach [-5, 5] for L = 10
+    segs = (Segment(-4.0, -3.0), Segment(-1.0, 1.0), Segment(3.0, 4.0))
+    return Instance(segs, (d,), L), d
+
+
+def test_hand_built_tours_covering_three_segments_pass(three_segments):
+    inst, d = three_segments
+    tours = (Tour(d, -4.0, -3.0), Tour(d, -1.0, 1.0), Tour(d, 3.0, 4.0))
+    assert check_tours(inst, tours).ok
+
+
+def test_dropping_the_middle_tour_leaves_that_segment_uncovered(three_segments):
+    inst, d = three_segments
+    res = check_tours(inst, (Tour(d, -4.0, -3.0), Tour(d, 3.0, 4.0)))
+    assert not res.ok
+    assert res.uncovered_length == pytest.approx(2.0)
+
+
+def test_one_long_tour_can_cover_two_segments(three_segments):
+    inst, d = three_segments
+    res = check_tours(inst, (Tour(d, -4.0, 1.0), Tour(d, 3.0, 4.0)))  # length 10
+    assert res.ok
+
+
+def test_missing_last_tour_leaves_only_the_last_segment_uncovered(three_segments):
+    inst, d = three_segments
+    res = check_tours(inst, (Tour(d, -4.0, 1.0),))
+    assert not res.ok
+    assert res.uncovered_length == pytest.approx(1.0)

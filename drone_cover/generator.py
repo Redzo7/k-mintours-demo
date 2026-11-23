@@ -222,8 +222,9 @@ def near_infeasible(
 
     The needle sits far right of everything else and one segment spans 99% of
     its tiny reach (radius sqrt(L*eps)). Only the needle reaches that segment,
-    and every tour there covers about 2*eps of x-length, so m grows like
-    1/sqrt(eps): the paper's example of an instance whose output size is
+    and every tour there covers at most about 2*eps of x-length (the
+    symmetric tour; the average over the segment is lower, about 0.7*eps
+    observed), so m grows like 1/sqrt(eps): the paper's example of an instance whose output size is
     unbounded in n and k (Section 1). Depot id k-1 is the needle.
     """
     _check_family_args(n, k)

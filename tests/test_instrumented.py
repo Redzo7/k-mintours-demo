@@ -1,9 +1,11 @@
+import numpy as np
 import pytest
 from helpers import random_feasible_instances
 
+from drone_cover.dominance import prune_dominated_and_order_depots
 from drone_cover.equilibrium import equilibrium_point
 from drone_cover.examples import basic
-from drone_cover.geometry import f, g
+from drone_cover.geometry import f, g, reachable_interval
 from drone_cover.instrumented import (
     PhaseTimes,
     equilibrium_point_fg,
@@ -55,6 +57,46 @@ def test_fg_and_ff_equilibria_differ_on_a_generic_pair():
     assert equilibrium_point(di, dj, L) != pytest.approx(
         equilibrium_point_fg(di, dj, L), abs=1e-6
     )
+
+
+def _overlapping_ordered_pairs(seed: int, count: int):
+    rng = np.random.default_rng(seed)
+    found = 0
+    while found < count:
+        ds = tuple(
+            Depot(j, float(rng.uniform(0, 10)), float(rng.uniform(0, 4.9)))
+            for j in range(2)
+        )
+        kept, _ = prune_dominated_and_order_depots(ds, L)
+        if len(kept) < 2:
+            continue
+        a, b = kept
+        if reachable_interval(b, L)[0] >= reachable_interval(a, L)[1]:
+            continue
+        found += 1
+        yield a, b
+
+
+def test_fg_equilibrium_root_is_unique():
+    """f(Di) - g(Dj) changes sign exactly once on the overlap, at the returned P."""
+    n_pairs = 0
+    for a, b in _overlapping_ordered_pairs(5, 300):
+        lo = reachable_interval(b, L)[0]
+        hi = reachable_interval(a, L)[1]
+        xs = np.linspace(lo, hi, 2000)
+        step = xs[1] - xs[0]
+        v = np.array([f(a, x, L) - g(b, x, L) for x in xs])
+        keep = np.abs(v) > 1e-12
+        signs = np.sign(v[keep])
+        flips = np.flatnonzero(np.diff(signs))
+        assert len(flips) == 1, (a, b)
+        kx = xs[keep]
+        crossing = kx[flips[0]]
+        p = equilibrium_point_fg(a, b, L)
+        assert p is not None
+        assert abs(p - crossing) <= step + (kx[flips[0] + 1] - crossing)
+        n_pairs += 1
+    assert n_pairs == 300
 
 
 def test_fg_equilibrium_none_when_reaches_do_not_overlap():

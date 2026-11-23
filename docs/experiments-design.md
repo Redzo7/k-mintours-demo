@@ -126,3 +126,32 @@ Kept fast, since CI runs `ruff check .` and `pytest -q`.
 
 - Page budget for this section (assumed 3 to 4 of 9 to 12 pages).
 - Whether baselines and the Figure 1 instance belong to this workstream.
+
+## Known limitations (from the final review)
+
+- E3 L axis: `solar`, `clustered` and `pipeline` scale all geometry with L, so
+  varying L yields the identical instance (verified: identical m_ff, m_nearest,
+  m_single for L = 8, 10, 14). Only `uniform` has a real L axis in E3. Rows for
+  the other families must not be pooled as independent samples across L.
+- E2 k axis: with `solar` each depot overlaps only its neighbour and the core
+  stops computing equilibria at the first non-overlapping depot, so measured
+  equilibrium work is linear in k (29, 125, 509 evaluations for k = 16, 64, 256),
+  not k^2; m also grows with k. The k^2 term of O(m + n + k^2) is therefore not
+  exercised by this grid, and the report should say the implementation is O(k*d)
+  for overlap degree d. A dense-overlap k axis would be needed to show k^2.
+- `t_ref` is the median of `timing_reps` runs and `t_total` is the sum of
+  per-phase medians, not the median of totals.
+- `best_single_depot_count` is a heuristic (closest depot that reaches the whole
+  segment) and returns None on some instances, so m_single exists only on a
+  subset; E3 must compute that gap on paired rows only and report the fraction
+  of rows.
+- The `ok_*` CSV columns mix booleans and empty strings; filter on
+  `status == "ok"` before converting to bool.
+- E1 mismatches (ok_ff false or ref_equals_ff false) are visible in the CSV but
+  do not change the runner's exit code (only `status != ok` does), and the dump
+  to `results/mismatches/` described above was not implemented (instances
+  regenerate from seed and params).
+- `test_clustered_depots_form_at_most_the_requested_groups` also passes for
+  unclustered depots, and the timeout test would not detect a missing worker
+  restart (both kept deliberately); `k_after_pruning`
+  in E4 is the check that clustering took effect.

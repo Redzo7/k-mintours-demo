@@ -1,0 +1,121 @@
+# Statistics generation and validation: design
+
+Date: 2026-11-23. Scope: workstream C of the project plan (instances, validation,
+experiments, analysis). The core algorithm, demo and per-phase timing in the core
+are out of scope.
+
+## Goals
+
+1. Show, independently of the solver, that `solve_k_mintours` returns valid and
+   optimal solutions (E1).
+2. Measure how runtime scales and compare with O(m + n + k²) (E2).
+3. Quantify how much tour count the algorithm saves over naive baselines (E3).
+4. Turn the paper's Def. 11 / Prop. 12 inconsistency (f = f vs f = g) into a
+   measured finding (E8).
+5. Optional, depending on the page budget: E4 to E7 (pruning, L sensitivity,
+   work spread, numerical robustness).
+
+Deliverable: a 3 to 4 page "experiments and statistics" section of a shared
+9 to 12 page report, backed by figures from `notebooks/02_analysis.ipynb`.
+
+## Decisions
+
+- **Scope:** plan all of E1 to E8; E1, E2, E3 and E8 are core, E4 to E7 optional.
+- **Solver hooks:** wrap, do not modify the core. `instrumented.py` re-implements
+  the solver loop from the public pieces.
+- **Results:** `results/` stays git-ignored. One command regenerates the CSV from
+  seeds. The notebook reads whatever CSV is present.
+- **Structure:** small modules plus a thin runner (not one big file, not
+  notebook-first).
+
+## Units
+
+| Unit | Purpose | Depends on |
+|---|---|---|
+| `validate.py` | `check_solution(instance, solution)`: pass/fail, max length excess, uncovered length. Merges tour intervals and checks each segment lies inside the union; each tour has length <= L (+2·EPS slack) and reachable ends. Replaces the sampling check in `tests/helpers.py`. | `models`, `geometry.dist` |
+| `reference.py` | Furthest-reach greedy (independent solver); lower bound = ceil(total length / longest single-tour x-coverage); numeric check that x -> x + f(D, x) is non-decreasing per depot. | `geometry.f` |
+| `baselines.py` | Nearest depot (Voronoi cells, 1-depot greedy per cell), best single depot per segment, no pruning. Each returns a tour count. | `greedy_cover`, `geometry` |
+| `generator.py` | Five family functions with a common `(seed, n, k, L, ...)` signature and a `FAMILIES` registry. Existing `random_instance` stays. | `models`, `geometry` |
+| `instrumented.py` | Copy of the solver loop with `equilibrium="ff"\|"fg"` and per-phase timing (prune, equilibrium, greedy). | public core pieces |
+| `experiments.py` | Thin runner: grid, per-run worker process with timeout, one CSV row per run, one-command CLI. | all above |
+| `notebooks/02_analysis.ipynb` | Reads `results/*.csv`; no solver logic. | pandas, seaborn |
+
+`validate.py` and `reference.py` share only `geometry.f` with the solver; `f`
+itself is verified against the perimeter equation in tests.
+
+Data flow: grid -> `generator(seed)` -> instrumented solve (ff and fg), baselines,
+reference, checker -> one CSV row -> notebook.
+
+## Instance families
+
+All return a feasible `Instance`. Feasibility is built in (segments placed inside
+the union of strictly reachable intervals) with a rejection fallback and a try cap.
+
+| Family | Construction |
+|---|---|
+| `uniform` | Existing `random_instance` logic; depot h < 0.95·L/2. |
+| `solar` | n equal panels, small equal gaps; depots evenly spaced at one height, spacing below the reach width 2·sqrt(L²/4 − h²). |
+| `pipeline` | Few segments much longer than L; depot spacing about 0.9 × reach width. (Spacing of L or more would be infeasible, since the reach width is at most L.) |
+| `clustered` | Depots from a few Gaussian clusters; segments uniform in the reachable union; many dominated depots expected. |
+| `near_infeasible` | A `uniform` instance with one segment end at Mr(D) − eps, eps from 1e-1 down to about 1e-6. |
+
+Parameter values are proposals and are fixed when the grid is written.
+
+## CSV schema (one row per run)
+
+- Identity: `family, seed, n, k, L, params` (JSON), `n_actual`
+- Structure: `k_after_pruning, pct_unused_depots`, `tours_per_depot` (JSON list)
+- Tour counts: `m_ff, m_fg, m_ref, m_lb, m_nearest, m_single, m_nopruning`
+- Checks: `ok_ff, ok_fg, ok_ref, ref_equals_ff`
+- Timing: `t_prune, t_equilibrium, t_greedy, t_total`, `timing_reps`
+  (median of 5 on the E2 grid, 1 elsewhere)
+- Outcome: `status` (`ok`, `timeout`, `m_capped`, `error`), `error_msg`
+- Machine: `python, numpy, platform, cpu`
+
+## Experiments
+
+At least 30 seeds per setting; bootstrap 95% CIs.
+
+| ID | Computes | Method |
+|---|---|---|
+| E1 | Checker pass rate; `m_ff` vs `m_ref` and `m_lb`, 1000+ seeds, all families | Count exact matches. Log each mismatch and dump the instance to `results/mismatches/*.json`. |
+| E2 | Phase times vs n, k, m, one at a time | Log-log slope with bootstrap CI; OLS fit `t ~ a·m + b·n + c·k²`. m is an output, so it is controlled indirectly (e.g. `pipeline` segment length) and binned by observed m. |
+| E3 | `(m_baseline − m_ff)/m_ff` by family, depot density, L | Paired Wilcoxon (ties and zeros reported); bootstrap CI of mean gap. |
+| E8 | `m_fg`, `ok_fg` vs `m_ff` | `"fg"` variant uses its own `brentq` with the paper's proof brackets. Report where variants differ and which one the checker or reference rejects. |
+| E4 | % dominated, % unused depots | Proportions by family. Optional. |
+| E5 | m and tours per depot vs L, just feasible to large | Curve with CI. Optional. |
+| E6 | Tours per used depot | Histogram, Gini coefficient. Optional. |
+| E7 | Failures and `brentq` errors (tiny EPS, near-equal depot x, h -> 0) | Counts by setting. Optional. |
+
+## Error handling
+
+- Each run executes in a worker process (`multiprocessing`) with a per-run timeout;
+  Windows has no `signal.alarm`. A timeout or exception becomes a row with
+  `status`, never a crash.
+- The core greedy has no tour cap and is not modified. The near-infeasible eps
+  range is chosen to keep m manageable; the timeout is the backstop.
+- All randomness uses `numpy.random.default_rng(seed)`. The grid config is written
+  next to the CSV.
+
+## Testing
+
+Kept fast, since CI runs `ruff check .` and `pytest -q`.
+
+- Checker: deliberately broken solutions (dropped tour, tour longer than L,
+  unreachable end) must each be rejected.
+- Reference: `m_ref` equals the solver on 500 tiny random instances; `m_lb <= m`.
+- Wrapper: `instrumented` with `"ff"` equals `solve_k_mintours`.
+- Generators: each family is deterministic per seed, feasible and solvable.
+- Runner: tiny-grid smoke test, including a forced-timeout case.
+
+## Hooks to confirm with the core owner (not blocking)
+
+- An `equilibrium` option and phase timing in `solve_k_mintours` would let
+  `instrumented.py` be dropped later.
+- `greedy_cover_traced` copies the remaining segments on every recursion step
+  (`list(segments)`, `segs[i+1:]`), which may add an n·k term that E2 would show.
+
+## Open items
+
+- Page budget for this section (assumed 3 to 4 of 9 to 12 pages).
+- Whether baselines and the Figure 1 instance belong to this workstream.

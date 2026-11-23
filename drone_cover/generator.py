@@ -114,28 +114,34 @@ def solar(
     L: float = 10.0,
     height_ratio: float = 0.3,
     fill: float = 0.8,
+    spacing_ratio: float = 1.5,
 ) -> Instance:
     """Solar farm: n equal panels, equal gaps, k evenly spaced equal-height depots.
 
-    Depot spacing is 1.5 reach radii (< 2, so neighbouring reaches overlap) with
-    a seeded +-5% jitter and a seeded start offset. The panels tile the union of
+    Depot spacing is `spacing_ratio` reach radii (default 1.5, < 2, so
+    neighbouring reaches overlap) with a seeded +-5% jitter and a seeded start
+    offset. spacing_ratio must be in (0, 1.8]: above that the jitter could split
+    the reach union. A small ratio (e.g. 1.5 / k) packs all depots into one
+    reach width, so every depot overlaps every other (dense overlap). The panels tile the union of
     the strictly reachable intervals, so the instance is feasible by
     construction and exactly n segments are returned.
     """
     _check_family_args(n, k)
     if not 0 <= height_ratio < 1 or not 0 < fill < 1:
         raise ValueError("height_ratio must be in [0, 1) and fill in (0, 1)")
+    if not 0 < spacing_ratio <= 1.8:
+        raise ValueError(f"spacing_ratio must be in (0, 1.8], got {spacing_ratio}")
     rng = np.random.default_rng(seed)
     h = height_ratio * L / 2
     reach = float(np.sqrt(L * L / 4 - h * h))
-    spacing = 1.5 * reach
+    spacing = spacing_ratio * reach
     x0 = float(rng.uniform(0, spacing))
     depots = tuple(
         Depot(j, x0 + j * spacing + float(rng.uniform(-0.05, 0.05)) * spacing, h)
         for j in range(k)
     )
     union = _strict_union(depots, L)
-    assert len(union) == 1  # spacing * 1.1 < 2 * reach: reaches always overlap
+    assert len(union) == 1  # spacing_ratio <= 1.8: spacing * 1.05 < 2 * reach
     return Instance(_regular_segments(union[0][0], union[0][1], n, fill), depots, L)
 
 

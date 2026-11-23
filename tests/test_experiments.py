@@ -1,7 +1,9 @@
 import csv
 import dataclasses
+import itertools
 import json
 
+import numpy as np
 import pytest
 
 from drone_cover.experiments import (
@@ -169,3 +171,37 @@ def test_every_named_grid_builds_specs_for_known_families():
         specs = build(2)
         assert specs, name
         assert all(s.family in FAMILIES for s in specs), name
+
+
+def _normalised(inst):
+    """All coordinates divided by the instance's own L, so scaled copies match."""
+    s = inst.L
+    return np.array(
+        [c / s for g in inst.segments for c in (g.xl, g.xr)]
+        + [c / s for d in inst.depots for c in (d.x, d.h)]
+    )
+
+
+def test_e3_grid_has_no_duplicate_instances_per_family_seed_k():
+    # Regression: for solar/clustered, varying L alone gave scaled copies.
+    # Compared with a tolerance: the generators' absolute epsilon makes scaled
+    # copies differ at about 1e-8, so exact or rounded comparison is fragile.
+    from collections import defaultdict
+
+    from drone_cover.generator import FAMILIES
+
+    groups = defaultdict(list)
+    for spec in GRIDS["e3"](1):
+        inst = FAMILIES[spec.family](spec.seed, spec.n, spec.k, spec.L, **spec.params)
+        groups[(spec.family, spec.seed, spec.k)].append(_normalised(inst))
+    assert groups
+    for key, insts in groups.items():
+        for a, b in itertools.combinations(insts, 2):
+            same = a.shape == b.shape and np.allclose(a, b, rtol=0, atol=1e-6)
+            assert not same, key
+
+
+def test_e2_k_dense_grid_scales_spacing_with_k():
+    specs = GRIDS["e2_k_dense"](1)
+    assert specs
+    assert all(s.params["spacing_ratio"] == 1.5 / s.k for s in specs)

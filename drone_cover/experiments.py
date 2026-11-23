@@ -274,12 +274,31 @@ def grid_e2_n(seeds: int) -> list[RunSpec]:
 
 
 def grid_e2_k(seeds: int) -> list[RunSpec]:
-    """E2, k axis: solar with n fixed (m grows with k; the regression separates)."""
+    """E2, k axis: solar with n fixed (m grows with k; the regression separates).
+
+    Sparse contrast to e2_k_dense: depots overlap only their neighbour.
+    """
     return [
         RunSpec("solar", s, 100, k, timing_reps=5, baselines=False)
         for k in (4, 8, 16, 32, 64, 128, 256, 512)
         for s in range(seeds)
     ]
+
+
+def grid_e2_k_dense(seeds: int) -> list[RunSpec]:
+    """E2, dense k axis: solar with n fixed and spacing_ratio = 1.5 / k.
+
+    Unlike e2_k, the whole depot span is about 1.5 reach radii, so every depot
+    overlaps all later ones (the k^2 equilibrium term) and m stays near constant.
+    """
+    return [
+        RunSpec(
+            "solar", s, 100, k, params={"spacing_ratio": 1.5 / k},
+            timing_reps=5, baselines=False,
+        )
+        for k in (4, 8, 16, 32, 64, 128, 256)
+        for s in range(seeds)
+    ]  # fmt: skip
 
 
 def grid_e2_m(seeds: int) -> list[RunSpec]:
@@ -295,12 +314,21 @@ def grid_e2_m(seeds: int) -> list[RunSpec]:
 
 
 def grid_e3(seeds: int) -> list[RunSpec]:
-    """E3: baseline gap by family, depot count and L."""
+    """E3: baseline gap by family, depot count and a family-specific axis.
+
+    L is varied only for `uniform`: solar and clustered scale all geometry with
+    L, so an L axis would give scaled copies of one instance. They vary
+    height_ratio and spread_ratio instead.
+    """
+    axes: list[tuple[str, float, dict[str, float]]] = [
+        ("uniform", L, {}) for L in (8.0, 10.0, 14.0)
+    ]
+    axes += [("solar", 10.0, {"height_ratio": h}) for h in (0.1, 0.3, 0.6)]
+    axes += [("clustered", 10.0, {"spread_ratio": r}) for r in (0.05, 0.15, 0.4)]
     return [
-        RunSpec(fam, s, 20, k, L)
-        for fam in ("uniform", "solar", "clustered")
+        RunSpec(fam, s, 20, k, L, dict(params))
+        for fam, L, params in axes
         for k in (4, 8, 16)
-        for L in (8.0, 10.0, 14.0)
         for s in range(seeds)
     ]
 
@@ -310,6 +338,7 @@ GRIDS: dict[str, Callable[[int], list[RunSpec]]] = {
     "e1": grid_e1,
     "e2_n": grid_e2_n,
     "e2_k": grid_e2_k,
+    "e2_k_dense": grid_e2_k_dense,
     "e2_m": grid_e2_m,
     "e3": grid_e3,
 }

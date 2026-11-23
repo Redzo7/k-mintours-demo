@@ -83,7 +83,7 @@ At least 30 seeds per setting; bootstrap 95% CIs.
 | ID | Computes | Method |
 |---|---|---|
 | E1 | Checker pass rate; `m_ff` vs `m_ref` and `m_lb`, 1000+ seeds, all families | Count exact matches. Log each mismatch and dump the instance to `results/mismatches/*.json`. |
-| E2 | Phase times vs n, k, m, one at a time | Log-log slope with bootstrap CI; OLS fit `t ~ a·m + b·n + c·k²` over all E2 rows. n axis: `solar` with k fixed (m stays constant). k axis: `solar` with n fixed (m grows with k, so the regression separates the terms). m axis: `near_infeasible` eps sweep with n and k fixed. |
+| E2 | Phase times vs n, k, m, one at a time | Log-log slope with bootstrap CI; OLS fit `t ~ a·m + b·n + c·k²` over all E2 rows. n axis: `solar` with k fixed (m stays constant). k axis: `solar` with n fixed (m grows with k, so the regression separates the terms); `e2_k` is the sparse contrast (each depot overlaps only its neighbour), `e2_k_dense` sets `spacing_ratio = 1.5/k` so all depots mutually overlap, m stays constant and the k^2 equilibrium term is exercised. m axis: `near_infeasible` eps sweep with n and k fixed. |
 | E3 | `(m_baseline − m_ff)/m_ff` by family, depot density, L | Paired Wilcoxon (ties and zeros reported); bootstrap CI of mean gap. |
 | E8 | `m_fg`, `ok_fg` vs `m_ff` | `"fg"` variant uses its own `brentq` with the paper's proof brackets. Report where variants differ and which one the checker or reference rejects. |
 | E4 | % dominated, % unused depots | Proportions by family. Optional. |
@@ -129,16 +129,20 @@ Kept fast, since CI runs `ruff check .` and `pytest -q`.
 
 ## Known limitations (from the final review)
 
-- E3 L axis: `solar`, `clustered` and `pipeline` scale all geometry with L, so
-  varying L yields the identical instance (verified: identical m_ff, m_nearest,
-  m_single for L = 8, 10, 14). Only `uniform` has a real L axis in E3. Rows for
-  the other families must not be pooled as independent samples across L.
-- E2 k axis: with `solar` each depot overlaps only its neighbour and the core
-  stops computing equilibria at the first non-overlapping depot, so measured
-  equilibrium work is linear in k (29, 125, 509 evaluations for k = 16, 64, 256),
-  not k^2; m also grows with k. The k^2 term of O(m + n + k^2) is therefore not
-  exercised by this grid, and the report should say the implementation is O(k*d)
-  for overlap degree d. A dense-overlap k axis would be needed to show k^2.
+- E3 L axis (resolved): `solar`, `clustered` and `pipeline` scale all geometry
+  with L, so varying L yielded the identical instance (identical m_ff,
+  m_nearest, m_single for L = 8, 10, 14) and pooled rows tripled one sample.
+  E3 now varies L only for `uniform`, `height_ratio` (0.1, 0.3, 0.6) for
+  `solar` and `spread_ratio` (0.05, 0.15, 0.4) for `clustered`; a test checks
+  that no two E3 specs of one (family, seed, k) give the same instance.
+- E2 k axis (resolved): with `solar` each depot overlaps only its neighbour and
+  the core stops computing equilibria at the first non-overlapping depot, so
+  `e2_k` measures linear equilibrium work (29, 125, 509 evaluations for
+  k = 16, 64, 256), not k^2. `e2_k_dense` (`spacing_ratio = 1.5/k`) fixes this:
+  measured `equilibrium_point` calls are exactly k(k-1)/2 (120, 496, 2016, 8128
+  for k = 16, 32, 64, 128) with m = 6 and no pruning. Keep `e2_k` as the sparse
+  contrast; the report should say the implementation is O(k*d) for overlap
+  degree d.
 - `t_ref` is the median of `timing_reps` runs and `t_total` is the sum of
   per-phase medians, not the median of totals.
 - `best_single_depot_count` is a heuristic (closest depot that reaches the whole

@@ -138,3 +138,22 @@ def test_near_infeasible_rejects_bad_arguments(kwargs):
     args = {"seed": 0, "n": 4, "k": 3, "eps": 1e-3} | kwargs
     with pytest.raises(ValueError):
         near_infeasible(**args)
+
+
+def test_solar_default_spacing_ratio_is_unchanged():
+    assert solar(0, 12, 6) == solar(0, 12, 6, spacing_ratio=1.5)
+
+
+@pytest.mark.parametrize("ratio", [0, -1.0, 2.0])
+def test_solar_rejects_bad_spacing_ratio(ratio):
+    with pytest.raises(ValueError):
+        solar(0, 12, 6, spacing_ratio=ratio)
+
+
+def test_solar_dense_depots_all_lie_within_one_reach_width():
+    inst = solar(0, 20, 32, spacing_ratio=1.5 / 32)
+    validate_instance(inst)
+    h = inst.depots[0].h
+    reach = (inst.L**2 / 4 - h**2) ** 0.5
+    xs = [d.x for d in inst.depots]
+    assert max(xs) - min(xs) < 2 * reach

@@ -364,30 +364,59 @@ def git_state() -> dict[str, object]:
     }
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Run an experiment grid and write one CSV row per run."
-    )
-    parser.add_argument("grid", choices=sorted(GRIDS))
-    parser.add_argument("--seeds", type=int, default=30, help="seeds per setting")
-    parser.add_argument("--out", type=Path, help="CSV path (default results/GRID.csv)")
-    parser.add_argument("--timeout", type=float, default=60.0, help="seconds per run")
-    args = parser.parse_args(argv)
+# Order used by `all`: the quick validity grids first, the timing grids (which
+# need a quiet machine) last.
+ALL_GRIDS: tuple[str, ...] = ("e1", "e3", "e2_n", "e2_k", "e2_k_dense", "e2_m")
 
-    out = args.out or Path("results") / f"{args.grid}.csv"
-    specs = GRIDS[args.grid](args.seeds)
+
+def _run_named_grid(name: str, seeds: int, out: Path, timeout: float) -> int:
+    """Write the grid's config next to its CSV, run it; returns the non-ok count."""
+    specs = GRIDS[name](seeds)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.with_suffix(".config.json").write_text(
         json.dumps(
-            {"grid": args.grid, "seeds": args.seeds, "timeout": args.timeout,
+            {"grid": name, "seeds": seeds, "timeout": timeout,
              "runs": len(specs), **git_state(), **MACHINE},
             indent=2,
         ),
         encoding="utf-8",
     )  # fmt: skip
-    n_bad = run_grid(specs, out, args.timeout)
+    n_bad = run_grid(specs, out, timeout)
     print(f"{len(specs)} runs written to {out}; {n_bad} not ok", file=sys.stderr)
-    return 1 if n_bad else 0
+    return n_bad
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run an experiment grid (or `all` of them) and write one CSV "
+        "row per run."
+    )
+    parser.add_argument("grid", choices=[*sorted(GRIDS), "all"])
+    parser.add_argument("--seeds", type=int, default=30, help="seeds per setting")
+    parser.add_argument(
+        "--e1-seeds", type=int, default=1000, help="seeds per E1 setting with `all`"
+    )
+    parser.add_argument("--out", type=Path, help="CSV path (default results/GRID.csv)")
+    parser.add_argument(
+        "--out-dir", type=Path, default=Path("results"), help="folder for `all`"
+    )
+    parser.add_argument("--timeout", type=float, default=60.0, help="seconds per run")
+    args = parser.parse_args(argv)
+
+    if args.grid != "all":
+        out = args.out or args.out_dir / f"{args.grid}.csv"
+        return 1 if _run_named_grid(args.grid, args.seeds, out, args.timeout) else 0
+
+    if args.out is not None:
+        parser.error("--out names one file; use --out-dir with `all`")
+    total_bad = 0
+    for name in ALL_GRIDS:
+        seeds = args.e1_seeds if name == "e1" else args.seeds
+        total_bad += _run_named_grid(
+            name, seeds, args.out_dir / f"{name}.csv", args.timeout
+        )
+    print(f"all grids done; {total_bad} runs not ok", file=sys.stderr)
+    return 1 if total_bad else 0
 
 
 if __name__ == "__main__":

@@ -154,6 +154,60 @@ def test_main_exit_code_reflects_bad_runs(monkeypatch, tmp_path, n_bad, code):
     assert (tmp_path / "x.config.json").exists()
 
 
+ALL_GRIDS = {"e1", "e3", "e2_n", "e2_k", "e2_k_dense", "e2_m"}
+
+
+def test_all_runs_every_grid_with_its_seed_count(monkeypatch, tmp_path):
+    import drone_cover.experiments as exp
+
+    calls: dict[str, int] = {}
+
+    def fake_run_grid(specs, out, timeout, progress=True):
+        calls[out.stem] = len(specs)
+        return 0
+
+    monkeypatch.setattr(exp, "run_grid", fake_run_grid)
+    argv = ["all", "--seeds", "2", "--e1-seeds", "3", "--out-dir", str(tmp_path)]
+    assert exp.main(argv) == 0
+    assert set(calls) == ALL_GRIDS
+    assert calls["e1"] == len(GRIDS["e1"](3))
+    assert calls["e3"] == len(GRIDS["e3"](2))
+    assert calls["e2_k_dense"] == len(GRIDS["e2_k_dense"](2))
+    for name in ALL_GRIDS:
+        assert (tmp_path / f"{name}.config.json").exists()
+
+
+def test_all_fails_if_any_grid_has_bad_runs(monkeypatch, tmp_path):
+    import drone_cover.experiments as exp
+
+    monkeypatch.setattr(
+        exp, "run_grid", lambda specs, out, *a, **k: 1 if out.stem == "e3" else 0
+    )
+    argv = ["all", "--seeds", "1", "--e1-seeds", "1", "--out-dir", str(tmp_path)]
+    assert exp.main(argv) == 1
+
+
+def test_all_rejects_a_single_output_file(tmp_path):
+    import drone_cover.experiments as exp
+
+    with pytest.raises(SystemExit):
+        exp.main(["all", "--out", str(tmp_path / "x.csv")])
+
+
+def test_rerunning_a_grid_reproduces_every_non_timing_column(tmp_path):
+    specs = GRIDS["smoke"](1)
+    tables = []
+    for name in ("first", "second"):
+        out = tmp_path / f"{name}.csv"
+        assert run_grid(specs, out, timeout=120, progress=False) == 0
+        with out.open(newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        tables.append(
+            [{k: v for k, v in r.items() if not k.startswith("t_")} for r in rows]
+        )
+    assert tables[0] == tables[1]
+
+
 def test_config_json_records_the_git_commit(monkeypatch, tmp_path):
     import drone_cover.experiments as exp
 

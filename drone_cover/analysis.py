@@ -10,7 +10,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.stats import wilcoxon
 
 BOOL_COLUMNS = ("ok_ff", "ok_fg", "ok_ref", "ref_equals_ff")
 _CHUNK = 500  # bootstrap resamples per chunk, bounds memory for large inputs
@@ -37,20 +36,23 @@ class SlopeFit:
 
 
 @dataclass(frozen=True)
-class RegressionFit:
-    """Least-squares fit t = a*m + b*n + c*k^2 + d with bootstrap CIs."""
+class LinearFit:
+    """Least-squares line y = slope * x + intercept with bootstrap CIs."""
 
-    coef: dict[str, Estimate]  # keys: "m", "n", "k2", "const"
-    r2: float
+    slope: Estimate
+    intercept: Estimate
+    r2: float  # nan when y has zero variance
     n: int
 
 
 @dataclass(frozen=True)
-class WilcoxonResult:
-    n_pairs: int  # pairs with both values present
-    n_zero: int  # pairs with zero difference (dropped by the test)
-    statistic: float  # nan when every difference is zero
-    p_value: float  # 1.0 when every difference is zero
+class PairedCounts:
+    """Counts of pairs where candidate < / == / > reference."""
+
+    n_pairs: int
+    lower: int
+    tied: int
+    higher: int
 
 
 def _to_bool(value: object) -> bool:
@@ -166,89 +168,81 @@ def loglog_fit(
     return SlopeFit(slope, float(low), float(high), intercept, int(lx.size))
 
 
-def _design(df: pd.DataFrame) -> np.ndarray:
-    k = df["k_after_pruning"].to_numpy(dtype=float)
-    return np.column_stack(
-        [
-            df["m_ff"].to_numpy(dtype=float),
-            df["n_actual"].to_numpy(dtype=float),
-            k * k,
-            np.ones(len(df)),
-        ]
-    )
+def _ols(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """OLS slope and intercept along the last axis (vectorised over rows)."""
+    mx = x.mean(axis=-1, keepdims=True)
+    my = y.mean(axis=-1, keepdims=True)
+    sxx = ((x - mx) ** 2).sum(axis=-1)
+    sxy = ((x - mx) * (y - my)).sum(axis=-1)
+    slope = sxy / sxx
+    intercept = my[..., 0] - slope * mx[..., 0]
+    return slope, intercept
 
 
-def phase_regression(
-    df: pd.DataFrame,
-    time_col: str,
+def linear_fit(
+    x: Sequence[float] | np.ndarray,
+    y: Sequence[float] | np.ndarray,
     n_boot: int = 2000,
     seed: int = 0,
     level: float = 0.95,
-) -> RegressionFit:
-    """Least-squares fit time = a*m + b*n + c*k^2 + d (Theorem 1's terms).
+) -> LinearFit:
+    """Ordinary least squares of y on x with pairs-bootstrap CIs over points.
 
-    Uses `m_ff`, `n_actual` and `k_after_pruning` (the k the recursion runs
-    on). CIs come from a pairs bootstrap over rows.
-
-    Raises ValueError if the design matrix is rank-deficient (m, n and k must
-    each vary across the rows; a constant k makes k^2 collinear with the
-    constant). Bootstrap resamples with a rank-deficient design are skipped
-    and the CIs use the rest; if fewer than half are usable, ValueError.
+    Used for the per-grid fits t = a*x + b where each E2 grid isolates one term
+    of Theorem 1's O(m + n + k^2). Non-finite points are dropped; needs at
+    least three points with distinct x. `r2` is nan when y is constant.
     """
-    X = _design(df)
-    y = df[time_col].to_numpy(dtype=float)
-    if len(y) < X.shape[1] + 1:
-        raise ValueError("phase_regression needs more rows than coefficients")
-    if np.linalg.matrix_rank(X) < X.shape[1]:
-        raise ValueError(
-            "phase_regression: design is rank-deficient; m, n and k must each "
-            "vary across the rows"
-        )
-    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
-    resid = y - X @ beta
-    ss_tot = float(((y - y.mean()) ** 2).sum())
-    r2 = 1.0 - float((resid**2).sum()) / ss_tot if ss_tot > 0 else 1.0
+    xa = np.asarray(x, dtype=float)
+    ya = np.asarray(y, dtype=float)
+    keep = np.isfinite(xa) & np.isfinite(ya)
+    xs, ys = xa[keep], ya[keep]
+    if xs.size < 3 or np.ptp(xs) <= 0:
+        raise ValueError("linear_fit needs >= 3 points with distinct x")
+    slope, intercept = _ols(xs, ys)
+    slope, intercept = float(slope), float(intercept)
+    ss_tot = float(((ys - ys.mean()) ** 2).sum())
+    resid = ys - (slope * xs + intercept)
+    r2 = 1.0 - float((resid**2).sum()) / ss_tot if ss_tot > 0 else float("nan")
     a = _alpha(level)
     rng = np.random.default_rng(seed)
-    rows: list[np.ndarray] = []
-    for _ in range(n_boot):
-        idx = rng.integers(0, len(y), size=len(y))
-        if np.linalg.matrix_rank(X[idx]) < X.shape[1]:
-            continue  # skipped: lstsq would return an arbitrary solution
-        coef_i, *_ = np.linalg.lstsq(X[idx], y[idx], rcond=None)
-        rows.append(coef_i)
-    if len(rows) < n_boot / 2:
-        raise ValueError(
-            f"phase_regression: {n_boot - len(rows)} of {n_boot} bootstrap "
-            "resamples are rank-deficient; m, n and k must vary across rows"
-        )
-    lows, highs = np.quantile(np.array(rows), [a, 1.0 - a], axis=0)
-    names = ("m", "n", "k2", "const")
-    coef = {
-        name: Estimate(float(beta[j]), float(lows[j]), float(highs[j]))
-        for j, name in enumerate(names)
-    }
-    return RegressionFit(coef=coef, r2=r2, n=len(y))
+    slopes: list[np.ndarray] = []
+    intercepts: list[np.ndarray] = []
+    for start in range(0, n_boot, _CHUNK):
+        size = min(_CHUNK, n_boot - start)
+        idx = rng.integers(0, xs.size, size=(size, xs.size))
+        xb, yb = xs[idx], ys[idx]
+        ok = np.ptp(xb, axis=1) > 0
+        if ok.any():
+            s_i, i_i = _ols(xb[ok], yb[ok])
+            slopes.append(s_i)
+            intercepts.append(i_i)
+    if not slopes:
+        raise ValueError("linear_fit: every bootstrap resample has a single x value")
+    qs = [a, 1.0 - a]
+    s_lo, s_hi = np.quantile(np.concatenate(slopes), qs)
+    i_lo, i_hi = np.quantile(np.concatenate(intercepts), qs)
+    return LinearFit(
+        Estimate(slope, float(s_lo), float(s_hi)),
+        Estimate(intercept, float(i_lo), float(i_hi)),
+        r2,
+        int(xs.size),
+    )
 
 
-def paired_wilcoxon(
-    a: Sequence[float] | np.ndarray, b: Sequence[float] | np.ndarray
-) -> WilcoxonResult:
-    """Two-sided Wilcoxon signed-rank test on paired values.
+def compare_paired(
+    candidate: Sequence[float] | np.ndarray, reference: Sequence[float] | np.ndarray
+) -> PairedCounts:
+    """Count pairs with candidate < / == / > reference (NaN pairs dropped).
 
-    Pairs with a missing value are dropped. Zero differences are counted and
-    dropped (`zero_method="wilcox"`). If every difference is zero there is
-    nothing to test: statistic is nan and p is 1.0.
+    For tour counts, `lower` means the candidate needed fewer tours.
     """
-    xa = np.asarray(a, dtype=float)
-    xb = np.asarray(b, dtype=float)
-    if xa.shape != xb.shape:
-        raise ValueError("paired_wilcoxon needs equally long inputs")
-    keep = ~np.isnan(xa) & ~np.isnan(xb)
-    d = xa[keep] - xb[keep]
-    zero = np.isclose(d, 0.0, atol=1e-12)
-    n_zero = int(zero.sum())
-    if n_zero == d.size:
-        return WilcoxonResult(int(d.size), n_zero, float("nan"), 1.0)
-    res = wilcoxon(xa[keep], xb[keep], zero_method="wilcox", alternative="two-sided")
-    return WilcoxonResult(int(d.size), n_zero, float(res.statistic), float(res.pvalue))
+    c = np.asarray(candidate, dtype=float)
+    r = np.asarray(reference, dtype=float)
+    if c.shape != r.shape:
+        raise ValueError("compare_paired needs equally long inputs")
+    keep = ~np.isnan(c) & ~np.isnan(r)
+    c, r = c[keep], r[keep]
+    tied = np.isclose(c, r, atol=1e-12)
+    lower = int(((c < r) & ~tied).sum())
+    higher = int(((c > r) & ~tied).sum())
+    return PairedCounts(int(c.size), lower, int(tied.sum()), higher)

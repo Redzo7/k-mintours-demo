@@ -3,11 +3,12 @@ import pandas as pd
 import pytest
 
 from drone_cover.analysis import (
+    PairedCounts,
     bootstrap_ci,
+    compare_paired,
+    linear_fit,
     load_results,
     loglog_fit,
-    paired_wilcoxon,
-    phase_regression,
     rule_of_three,
 )
 
@@ -126,85 +127,59 @@ def test_loglog_fit_rejects_degenerate_input(x, y):
         loglog_fit(x, y)
 
 
-# --- phase_regression -------------------------------------------------------
+# --- linear_fit -------------------------------------------------------------
 
 
-def test_phase_regression_recovers_a_known_linear_model():
-    rng = np.random.default_rng(6)
-    n_rows = 300
-    df = pd.DataFrame(
-        {
-            "m_ff": rng.integers(5, 5000, n_rows),
-            "n_actual": rng.integers(5, 2000, n_rows),
-            "k_after_pruning": rng.integers(2, 200, n_rows),
-        }
-    )
-    df["t"] = (
-        0.004 * df["m_ff"]
-        + 0.0001 * df["n_actual"]
-        + 0.02 * df["k_after_pruning"] ** 2
-        + 0.3
-        + rng.normal(0, 0.01, n_rows)
-    )
-    fit = phase_regression(df, "t", n_boot=300, seed=7)
-    truth = {"m": 0.004, "n": 0.0001, "k2": 0.02, "const": 0.3}
-    for name, value in truth.items():
-        est = fit.coef[name]
-        assert est.low <= value <= est.high, (name, est)
-    assert fit.r2 > 0.999
-    assert fit.n == n_rows
+def test_linear_fit_recovers_a_known_line():
+    rng = np.random.default_rng(11)
+    x = np.repeat(np.linspace(10, 2000, 12), 10)
+    y = 0.004 * x + 0.3 + rng.normal(0, 0.05, x.size)
+    fit = linear_fit(x, y, n_boot=500, seed=7)
+    assert fit.slope.low <= 0.004 <= fit.slope.high
+    assert fit.intercept.low <= 0.3 <= fit.intercept.high
+    assert fit.r2 > 0.99
+    assert fit.n == x.size
 
 
-def test_phase_regression_rejects_a_rank_deficient_design():
-    rng = np.random.default_rng(9)
-    n_rows = 50
-    df = pd.DataFrame(
-        {
-            "m_ff": rng.integers(5, 5000, n_rows),
-            "n_actual": rng.integers(5, 2000, n_rows),
-            "k_after_pruning": [10] * n_rows,  # k^2 collinear with the constant
-        }
-    )
-    df["t"] = 0.004 * df["m_ff"] + 0.0001 * df["n_actual"] + 1.0
-    with pytest.raises(ValueError, match="rank-deficient"):
-        phase_regression(df, "t", n_boot=50)
+def test_linear_fit_exact_line_has_tight_cis():
+    x = np.linspace(1, 100, 20)
+    fit = linear_fit(x, 2.0 * x + 1.0)
+    assert fit.slope.value == pytest.approx(2.0)
+    assert fit.intercept.value == pytest.approx(1.0)
+    assert fit.slope.high - fit.slope.low < 1e-9
+    assert fit.intercept.high - fit.intercept.low < 1e-8
 
 
-def test_phase_regression_needs_enough_rows():
-    df = pd.DataFrame(
-        {"m_ff": [1, 2], "n_actual": [1, 2], "k_after_pruning": [1, 2], "t": [1, 2]}
-    )
+def test_linear_fit_constant_y_has_nan_r2():
+    fit = linear_fit([1.0, 2.0, 3.0, 4.0], [5.0, 5.0, 5.0, 5.0])
+    assert np.isnan(fit.r2)
+    assert fit.slope.value == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    "x,y", [([1.0, 2.0], [1.0, 2.0]), ([3.0, 3.0, 3.0], [1.0, 2.0, 3.0])]
+)
+def test_linear_fit_rejects_degenerate_input(x, y):
     with pytest.raises(ValueError):
-        phase_regression(df, "t")
+        linear_fit(x, y)
 
 
-# --- paired_wilcoxon --------------------------------------------------------
+def test_linear_fit_drops_non_finite_points():
+    x = [1.0, 2.0, np.nan, 3.0, 4.0, 5.0]
+    y = [2.0, 4.0, 6.0, 6.0, np.inf, 10.0]
+    fit = linear_fit(x, y)
+    assert fit.n == 4
+    assert fit.slope.value == pytest.approx(2.0)
 
 
-def test_paired_wilcoxon_detects_a_consistent_shift():
-    rng = np.random.default_rng(8)
-    b = rng.integers(5, 20, 40).astype(float)
-    a = b + rng.integers(1, 4, 40)
-    res = paired_wilcoxon(a, b)
-    assert res.n_pairs == 40 and res.n_zero == 0
-    assert res.p_value < 1e-6
+# --- compare_paired ---------------------------------------------------------
 
 
-def test_paired_wilcoxon_counts_zeros_and_drops_missing_pairs():
-    a = np.array([5.0, 6.0, np.nan, 7.0, 9.0, 4.0, 8.0, 6.0])
-    b = np.array([5.0, 5.0, 3.0, 6.0, 7.0, 4.0, 5.0, 4.0])
-    res = paired_wilcoxon(a, b)
-    assert res.n_pairs == 7  # the nan pair is dropped
-    assert res.n_zero == 2  # (5, 5) and (4, 4)
-    assert 0.0 < res.p_value < 1.0
+def test_compare_paired_counts_with_nan_pairs_dropped():
+    res = compare_paired([5, 6, np.nan, 7, 4], [5, 5, 3, 8, 4])
+    assert res == PairedCounts(n_pairs=4, lower=1, tied=2, higher=1)
 
 
-def test_paired_wilcoxon_all_zero_differences():
-    res = paired_wilcoxon([1.0, 2.0, 3.0], [1.0, 2.0, 3.0])
-    assert res.n_zero == 3
-    assert np.isnan(res.statistic) and res.p_value == 1.0
-
-
-def test_paired_wilcoxon_rejects_unequal_lengths():
+def test_compare_paired_rejects_unequal_lengths():
     with pytest.raises(ValueError):
-        paired_wilcoxon([1.0, 2.0], [1.0])
+        compare_paired([1.0, 2.0], [1.0])

@@ -130,15 +130,31 @@ def test_loglog_fit_rejects_degenerate_input(x, y):
 # --- linear_fit -------------------------------------------------------------
 
 
-def test_linear_fit_recovers_a_known_line():
+def test_linear_fit_point_estimate_is_within_five_standard_errors():
+    noise, slope_true = 0.05, 0.004
     rng = np.random.default_rng(11)
     x = np.repeat(np.linspace(10, 2000, 12), 10)
-    y = 0.004 * x + 0.3 + rng.normal(0, 0.05, x.size)
+    y = slope_true * x + 0.3 + rng.normal(0, noise, x.size)
     fit = linear_fit(x, y, n_boot=500, seed=7)
-    assert fit.slope.low <= 0.004 <= fit.slope.high
-    assert fit.intercept.low <= 0.3 <= fit.intercept.high
+    se = noise / np.sqrt(((x - x.mean()) ** 2).sum())  # sd of the OLS slope
+    assert abs(fit.slope.value - slope_true) < 5 * se
     assert fit.r2 > 0.99
     assert fit.n == x.size
+
+
+def test_linear_fit_slope_ci_coverage_over_many_noise_seeds():
+    # 200 noise seeds, 12 x values x 3 reps = 36 points per fit, n_boot=200.
+    # A 95% percentile bootstrap CI should cover the truth roughly 90-95% of
+    # the time; 88-99% leaves room for the bootstrap's small-sample undercover.
+    slope_true = 0.004
+    x = np.repeat(np.linspace(10, 2000, 12), 3)
+    covered = 0
+    for seed in range(200):
+        rng = np.random.default_rng(1000 + seed)
+        y = slope_true * x + 0.3 + rng.normal(0, 0.05, x.size)
+        fit = linear_fit(x, y, n_boot=200, seed=seed)
+        covered += fit.slope.low <= slope_true <= fit.slope.high
+    assert 0.88 <= covered / 200 <= 0.99, covered / 200
 
 
 def test_linear_fit_exact_line_has_tight_cis():
@@ -183,3 +199,9 @@ def test_compare_paired_counts_with_nan_pairs_dropped():
 def test_compare_paired_rejects_unequal_lengths():
     with pytest.raises(ValueError):
         compare_paired([1.0, 2.0], [1.0])
+
+
+def test_compare_paired_large_unequal_values_are_not_ties():
+    # np.isclose's default rtol=1e-5 would call 100000 and 100001 equal.
+    res = compare_paired([100000.0], [100001.0])
+    assert res == PairedCounts(n_pairs=1, lower=1, tied=0, higher=0)

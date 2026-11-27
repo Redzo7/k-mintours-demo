@@ -242,7 +242,7 @@ def compare_paired(
         raise ValueError("compare_paired needs equally long inputs")
     keep = ~np.isnan(c) & ~np.isnan(r)
     c, r = c[keep], r[keep]
-    tied = np.isclose(c, r, atol=1e-12)
+    tied = np.isclose(c, r, rtol=0.0, atol=1e-12)
     lower = int(((c < r) & ~tied).sum())
     higher = int(((c > r) & ~tied).sum())
     return PairedCounts(int(c.size), lower, int(tied.sum()), higher)

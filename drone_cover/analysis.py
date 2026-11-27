@@ -154,9 +154,14 @@ def loglog_fit(
     for start in range(0, n_boot, _CHUNK):
         size = min(_CHUNK, n_boot - start)
         idx = rng.integers(0, lx.size, size=(size, lx.size))
-        boots.append(_slope(lx[idx], ly[idx]))
+        # A resample whose x values are all equal has no slope; drop it
+        # explicitly rather than trusting rounding to make the slope nan.
+        ok = np.ptp(lx[idx], axis=1) > 0
+        if ok.any():
+            boots.append(_slope(lx[idx][ok], ly[idx][ok]))
+    if not boots:
+        raise ValueError("loglog_fit: every bootstrap resample has a single x value")
     all_boots = np.concatenate(boots)
-    all_boots = all_boots[np.isfinite(all_boots)]  # resamples with one x
     low, high = np.quantile(all_boots, [a, 1.0 - a])
     return SlopeFit(slope, float(low), float(high), intercept, int(lx.size))
 
@@ -184,22 +189,40 @@ def phase_regression(
 
     Uses `m_ff`, `n_actual` and `k_after_pruning` (the k the recursion runs
     on). CIs come from a pairs bootstrap over rows.
+
+    Raises ValueError if the design matrix is rank-deficient (m, n and k must
+    each vary across the rows; a constant k makes k^2 collinear with the
+    constant). Bootstrap resamples with a rank-deficient design are skipped
+    and the CIs use the rest; if fewer than half are usable, ValueError.
     """
     X = _design(df)
     y = df[time_col].to_numpy(dtype=float)
     if len(y) < X.shape[1] + 1:
         raise ValueError("phase_regression needs more rows than coefficients")
+    if np.linalg.matrix_rank(X) < X.shape[1]:
+        raise ValueError(
+            "phase_regression: design is rank-deficient; m, n and k must each "
+            "vary across the rows"
+        )
     beta, *_ = np.linalg.lstsq(X, y, rcond=None)
     resid = y - X @ beta
     ss_tot = float(((y - y.mean()) ** 2).sum())
     r2 = 1.0 - float((resid**2).sum()) / ss_tot if ss_tot > 0 else 1.0
     a = _alpha(level)
     rng = np.random.default_rng(seed)
-    boots = np.empty((n_boot, X.shape[1]))
-    for i in range(n_boot):
+    rows: list[np.ndarray] = []
+    for _ in range(n_boot):
         idx = rng.integers(0, len(y), size=len(y))
-        boots[i], *_ = np.linalg.lstsq(X[idx], y[idx], rcond=None)
-    lows, highs = np.quantile(boots, [a, 1.0 - a], axis=0)
+        if np.linalg.matrix_rank(X[idx]) < X.shape[1]:
+            continue  # skipped: lstsq would return an arbitrary solution
+        coef_i, *_ = np.linalg.lstsq(X[idx], y[idx], rcond=None)
+        rows.append(coef_i)
+    if len(rows) < n_boot / 2:
+        raise ValueError(
+            f"phase_regression: {n_boot - len(rows)} of {n_boot} bootstrap "
+            "resamples are rank-deficient; m, n and k must vary across rows"
+        )
+    lows, highs = np.quantile(np.array(rows), [a, 1.0 - a], axis=0)
     names = ("m", "n", "k2", "const")
     coef = {
         name: Estimate(float(beta[j]), float(lows[j]), float(highs[j]))

@@ -110,6 +110,14 @@ def test_loglog_fit_drops_non_positive_points():
     assert fit.slope == pytest.approx(2.0)
 
 
+def test_loglog_fit_excludes_degenerate_bootstrap_resamples():
+    # Resamples drawing only the x=1 points have no spread and must be dropped.
+    fit = loglog_fit([1.0, 1.0, 2.0], [1.0, 1.0, 4.0], n_boot=2000, seed=0)
+    assert fit.slope == pytest.approx(2.0)
+    assert np.isfinite(fit.low) and np.isfinite(fit.high)
+    assert fit.low <= fit.high
+
+
 @pytest.mark.parametrize(
     "x,y", [([1.0, 2.0], [1.0, 2.0]), ([3.0, 3.0, 3.0], [1.0, 2.0, 3.0])]
 )
@@ -145,6 +153,21 @@ def test_phase_regression_recovers_a_known_linear_model():
         assert est.low <= value <= est.high, (name, est)
     assert fit.r2 > 0.999
     assert fit.n == n_rows
+
+
+def test_phase_regression_rejects_a_rank_deficient_design():
+    rng = np.random.default_rng(9)
+    n_rows = 50
+    df = pd.DataFrame(
+        {
+            "m_ff": rng.integers(5, 5000, n_rows),
+            "n_actual": rng.integers(5, 2000, n_rows),
+            "k_after_pruning": [10] * n_rows,  # k^2 collinear with the constant
+        }
+    )
+    df["t"] = 0.004 * df["m_ff"] + 0.0001 * df["n_actual"] + 1.0
+    with pytest.raises(ValueError, match="rank-deficient"):
+        phase_regression(df, "t", n_boot=50)
 
 
 def test_phase_regression_needs_enough_rows():

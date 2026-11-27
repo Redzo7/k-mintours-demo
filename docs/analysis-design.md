@@ -29,7 +29,7 @@ separate step.
 | `load_results(path)` | Read a results CSV, keep `status == "ok"` rows, convert `ok_*` and `ref_equals_ff` to real bools (the CSV mixes booleans and empty strings). |
 | `bootstrap_ci(values, stat, n_boot, seed, level)` | Percentile bootstrap CI of a statistic (default mean). Returns `(estimate, low, high)`. |
 | `loglog_fit(x, y, n_boot, seed, level)` | Least-squares slope of log(y) on log(x), with a pairs-bootstrap CI over runs. Non-positive values are dropped. |
-| `phase_regression(df, time_col, n_boot, seed, level)` | Least-squares fit `t = a*m + b*n + c*k^2 + d` on the pooled E2 rows, with bootstrap CIs per coefficient. |
+| `phase_regression(df, time_col, n_boot, seed, level)` | Least-squares fit `t = a*m + b*n + c*k^2 + d` with bootstrap CIs per coefficient. The notebook fits it on the three grids that isolate one term each (`e2_n`, `e2_k_dense`, `e2_m`); the sparse `e2_k` grid is left out because its equilibrium cost is linear in k (overlap degree 1), and pooling it makes the k^2 term meaningless (r^2 about 0.05 against about 1.0 without it). |
 | `paired_wilcoxon(a, b)` | Two-sided Wilcoxon signed-rank on paired values, dropping pairs with a missing value; reports n pairs, n zero differences, statistic and p-value. Zero differences use scipy's `zero_method="wilcox"` (they are dropped and counted). |
 
 All randomness via `numpy.random.default_rng(seed)`.
